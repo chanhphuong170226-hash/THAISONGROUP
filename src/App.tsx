@@ -6,7 +6,7 @@
 import { useState } from 'react';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
-const ORIGINAL_HTML_URL = '/assets/aistudio/Thai_Son_Group_Business_Plan_2027_25302a3e.html';
+const ORIGINAL_HTML_URL = '/thai-son-app.html';
 
 export default function App() {
   const [loaded, setLoaded] = useState(false);

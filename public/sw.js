@@ -1,5 +1,5 @@
-const CACHE_NAME = 'thai-son-bp2027-v1';
-const SOURCE_HTML = '/assets/aistudio/Thai_Son_Group_Business_Plan_2027_25302a3e.html';
+const CACHE_NAME = 'thai-son-bp2027-v2';
+const FAST_APP_HTML = '/thai-son-app.html';
 
 const PRECACHE_URLS = [
   '/',
@@ -8,7 +8,9 @@ const PRECACHE_URLS = [
   '/apple-touch-icon.png',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
-  SOURCE_HTML,
+  FAST_APP_HTML,
+  '/ts-assets/core.html',
+  '/ts-assets/inj.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -32,13 +34,14 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-
-  // Cache-first for the untouched original HTML file & fonts so repeat loads are instant
-  const isSourceHtml = url.origin === self.location.origin && url.pathname === SOURCE_HTML;
+  const isLocalAsset =
+    url.origin === self.location.origin &&
+    (url.pathname === FAST_APP_HTML || url.pathname.startsWith('/ts-assets/'));
   const isGoogleFonts =
     url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com';
 
-  if (isSourceHtml || isGoogleFonts) {
+  // Stale-while-revalidate for fast local app assets; cache-first for fonts and heavy lazy templates
+  if (isGoogleFonts || (isLocalAsset && /\/tpl-/.test(url.pathname))) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(request);
@@ -53,7 +56,24 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first with cache fallback for same-origin shell assets
+  if (isLocalAsset) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request);
+        const networkPromise = fetch(request)
+          .then((fresh) => {
+            if (fresh && fresh.status === 200) {
+              cache.put(request, fresh.clone()).catch(() => {});
+            }
+            return fresh;
+          })
+          .catch(() => cached);
+        return cached || networkPromise;
+      })
+    );
+    return;
+  }
+
   if (url.origin === self.location.origin) {
     event.respondWith(
       fetch(request)

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'thai-son-bp2027-v2';
+const CACHE_NAME = 'thai-son-bp2027-v3';
 const FAST_APP_HTML = '/thai-son-app.html';
 
 const PRECACHE_URLS = [
@@ -34,13 +34,18 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+
+  // Never cache live sync API calls
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
+    return;
+  }
+
   const isLocalAsset =
     url.origin === self.location.origin &&
     (url.pathname === FAST_APP_HTML || url.pathname.startsWith('/ts-assets/'));
   const isGoogleFonts =
     url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com';
 
-  // Stale-while-revalidate for fast local app assets; cache-first for fonts and heavy lazy templates
   if (isGoogleFonts || (isLocalAsset && /\/tpl-/.test(url.pathname))) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
@@ -56,25 +61,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (isLocalAsset) {
-    event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached = await cache.match(request);
-        const networkPromise = fetch(request)
-          .then((fresh) => {
-            if (fresh && fresh.status === 200) {
-              cache.put(request, fresh.clone()).catch(() => {});
-            }
-            return fresh;
-          })
-          .catch(() => cached);
-        return cached || networkPromise;
-      })
-    );
-    return;
-  }
-
-  if (url.origin === self.location.origin) {
+  // Network-first for html/js shell so sync upgrades reach all devices immediately
+  if (isLocalAsset || url.origin === self.location.origin) {
     event.respondWith(
       fetch(request)
         .then((response) => {

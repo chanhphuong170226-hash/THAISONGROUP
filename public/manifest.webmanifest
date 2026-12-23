@@ -1,0 +1,33 @@
+{
+  "id": "/",
+  "name": "Thái Sơn Group – PSM+ Business Plan 2027",
+  "short_name": "Thái Sơn",
+  "description": "Ứng dụng Kế hoạch kinh doanh 2027 của Vùng Thái Sơn, sử dụng mượt mà trên điện thoại, máy tính bảng và máy tính.",
+  "lang": "vi",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#04301f",
+  "background_color": "#04301f",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

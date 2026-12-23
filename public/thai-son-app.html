@@ -72,7 +72,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 <script>
 const $=s=>document.querySelector(s),esc=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const mem={};
-let _syncRev=0,_syncReady=null,_syncTimer=0,_syncInFlight=false,_pollTimer=0,_pendingSet={},_pendingDel=new Set(),_pendingLogs=[],_syncState='idle';
+let _syncRev=0,_syncReady=null,_syncTimer=0,_syncInFlight=false,_inFlightPromise=null,_inFlightSet={},_inFlightDel=new Set(),_pollTimer=0,_pendingSet={},_pendingDel=new Set(),_pendingLogs=[],_syncState='idle';
 const _rawSet=(k,v)=>{mem[k]=String(v);try{localStorage.setItem(k,v)}catch(e){}};
 const _rawDel=k=>{delete mem[k];try{localStorage.removeItem(k)}catch(e){}};
 const _isTsKey=k=>typeof k==='string'&&/^ts\.[a-zA-Z0-9._-]+$/.test(k);
@@ -84,13 +84,13 @@ function _applyServerData(serverData,rev){
  const toDrop=new Set(Object.keys(mem).filter(k=>_isTsKey(k)));
  try{Object.keys(localStorage).filter(_isTsKey).forEach(k=>toDrop.add(k))}catch(e){}
  for(const k of toDrop){
-  if(!Object.prototype.hasOwnProperty.call(incoming,k)&&!Object.prototype.hasOwnProperty.call(_pendingSet,k)){
+  if(!Object.prototype.hasOwnProperty.call(incoming,k)&&!Object.prototype.hasOwnProperty.call(_pendingSet,k)&&!Object.prototype.hasOwnProperty.call(_inFlightSet,k)){
    _rawDel(k);
   }
  }
  for(const [k,v] of Object.entries(incoming)){
   if(!_isTsKey(k)||typeof v!=='string')continue;
-  if(Object.prototype.hasOwnProperty.call(_pendingSet,k)||_pendingDel.has(k))continue;
+  if(Object.prototype.hasOwnProperty.call(_pendingSet,k)||_pendingDel.has(k)||Object.prototype.hasOwnProperty.call(_inFlightSet,k)||_inFlightDel.has(k))continue;
   _rawSet(k,v);
  }
  _accsCache=null;_logsCache=null;
@@ -110,6 +110,8 @@ async function _migrateLocalIfServerEmpty(){
 }
 async function syncPull(force=false){
  try{
+  if(_inFlightPromise)await _inFlightPromise;
+  if(Object.keys(_pendingSet).length||_pendingDel.size||_pendingLogs.length)await flushSync(false);
   const r=await fetch('/api/state',{cache:'no-store'});
   if(!r.ok)throw new Error('HTTP '+r.status);
   const j=await r.json();
@@ -138,36 +140,40 @@ async function flushSync(useBeacon=false){
   try{fetch('/api/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:payload,keepalive:true});_pendingSet={};_pendingDel.clear();_pendingLogs=[];return true}catch(e){}
   return false;
  }
- if(_syncInFlight){
-  return new Promise(res=>setTimeout(()=>flushSync(false).then(res),120));
+ if(_inFlightPromise){
+  await _inFlightPromise;
+  if(!Object.keys(_pendingSet).length&&!_pendingDel.size&&!_pendingLogs.length)return true;
  }
  const setObj=_pendingSet,delArr=[..._pendingDel],logArr=_pendingLogs;
  _pendingSet={};_pendingDel=new Set();_pendingLogs=[];
+ _inFlightSet={...setObj};_inFlightDel=new Set(delArr);
  _syncInFlight=true;_syncState='saving';
  _setSavedBadge('↻ Đang lưu & đồng bộ về Vùng...');
- try{
-  const r=await fetch('/api/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({set:setObj,del:delArr,appendLogs:logArr})});
-  if(!r.ok)throw new Error('HTTP '+r.status);
-  const j=await r.json();
-  if(typeof j.rev==='number')_syncRev=j.rev;
-  _syncState='ok';
-  _setSavedBadge('✓ Đã lưu & đồng bộ về Vùng');
-  if(Object.keys(_pendingSet).length||_pendingDel.size||_pendingLogs.length){
-   _syncInFlight=false;
-   return flushSync(false);
+ const task=(async()=>{
+  try{
+   const r=await fetch('/api/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({set:setObj,del:delArr,appendLogs:logArr})});
+   if(!r.ok)throw new Error('HTTP '+r.status);
+   const j=await r.json();
+   if(!j.ok)throw new Error(j.error||'Sync failed');
+   if(typeof j.rev==='number')_syncRev=j.rev;
+   _syncState='ok';
+   _setSavedBadge('✓ Đã lưu & đồng bộ về Vùng');
+   return true;
+  }catch(e){
+   _pendingSet={...setObj,..._pendingSet};
+   delArr.forEach(k=>{if(!Object.prototype.hasOwnProperty.call(_pendingSet,k))_pendingDel.add(k)});
+   _pendingLogs=[...logArr,..._pendingLogs].slice(-500);
+   _syncState='offline';
+   _setSavedBadge('⚠ Lưu tạm trên máy (mất mạng, sẽ tự đồng bộ)');
+   return false;
+  }finally{
+   _inFlightSet={};_inFlightDel=new Set();_syncInFlight=false;_inFlightPromise=null;
   }
-  return true;
- }catch(e){
-  // Put back unsent changes so nothing is ever lost and auto-retry when back online
-  _pendingSet={...setObj,..._pendingSet};
-  delArr.forEach(k=>{if(!Object.prototype.hasOwnProperty.call(_pendingSet,k))_pendingDel.add(k)});
-  _pendingLogs=[...logArr,..._pendingLogs].slice(-500);
-  _syncState='offline';
-  _setSavedBadge('⚠ Lưu tạm trên máy (mất mạng, sẽ tự đồng bộ)');
-  return false;
- }finally{
-  _syncInFlight=false;
- }
+ })();
+ _inFlightPromise=task;
+ const ok=await task;
+ if(ok&&(Object.keys(_pendingSet).length||_pendingDel.size||_pendingLogs.length))return flushSync(false);
+ return ok;
 }
 function _queueSync(){
  clearTimeout(_syncTimer);
@@ -255,19 +261,19 @@ function reset_(c){const a=accs(),x=a.find(v=>v.code===c);x.tmp=tempPw();x.pw=x.
 $('#fi').onchange=e=>{const f=e.target.files[0];if(f)bulk(f)};
 function list(){show('list');const all=accs(),tCount=all.filter(isTestAcc).length,rCount=all.length-tCount;$('#pn').innerHTML='<h2>Tài khoản khu vực</h2><div class="row"><button onclick="createForm()">Khởi tạo tài khoản PSM+</button><button class="g" onclick="testDataForm()">Tạo khu vực dùng thử</button><button class="'+(tCount?'r':'g')+'" onclick="delAllTest()"'+(tCount?'':' disabled')+'>Xóa tất cả khu vực dùng thử ('+tCount+')</button><button class="g" onclick="bulkForm()">Cấp tài khoản nhiều khu vực</button><button class="g" onclick="accXlsx()">Xuất file Excel</button><button class="g" onclick="backupJson()">Sao lưu (.json)</button><button class="g" onclick="restoreJsonForm()">Khôi phục (.json)</button></div><p class="meta-line">Tổng: <b>'+all.length+'</b> khu vực · Chính thức: <b>'+rCount+'</b> · Dùng thử: <b>'+tCount+'</b></p><div class="tw"><table><tr><th>Khu vực</th><th>Họ tên</th><th>Vị trí</th><th>Giới tính</th><th>Ngày sinh</th><th>CCCD</th><th>Điện thoại</th><th>Mật khẩu</th><th></th></tr>'+(all.map(a=>{const t=isTestAcc(a);return '<tr><td><b>'+a.code+'</b>'+(t?'<span class="tbadge">Dùng thử</span>':'')+'</td><td>'+esc(a.name)+'</td><td>'+esc(a.pos)+'</td><td>'+esc(a.sex)+'</td><td>'+esc(a.dob)+'</td><td>'+esc(a.cccd)+'</td><td>'+esc(a.phone)+'</td><td>'+(a.pw||a.tmp?'<span data-v="'+esc(a.pw||a.tmp)+'">••••••••</span> <button class="g" aria-label="Xem mật khẩu" onclick="const x=this.previousElementSibling;x.textContent=x.textContent===\'••••••••\'?x.dataset.v:\'••••••••\'">👁</button> '+(a.tmp?'(tạm)':'(PSM+ đặt)'):'Cấp lại để hiển thị')+'</td><td><button class="g" onclick="open_(\''+a.code+'\')">Xem</button> <button class="g" onclick="reset_(\''+a.code+'\')">Cấp lại mật khẩu</button> <button class="r" onclick="del(\''+a.code+'\')">Xóa khu vực</button></td></tr>'}).join('')||'<tr><td colspan="9">Chưa có khu vực. Bấm “Khởi tạo tài khoản PSM+” để thêm.</td></tr>')+'</table></div>'}
 function profile(){show('me');const m=me();$('#pn').innerHTML=`<h2>Thông tin ${title()}</h2>${fields(m)}<div class="row"><button onclick="saveMe()">Cập nhật thông tin</button></div>`}
-function saveMe(){const o=read(true);if(o){putMe({...me(),...o});msg('Cập nhật thành công')}}
+async function saveMe(){const o=read(true);if(o){putMe({...me(),...o});await flushSync(false);msg('Cập nhật thành công','<p>Thông tin đã được đồng bộ cho mọi thiết bị.</p>')}}
 function pwForm(type){let otp=null,target;dlg(`<h3>Đổi mật khẩu ${type==='mgr'?title():'PSM+'}</h3>${type==='psm'?`<label>Số CCCD<input id="c0" value="${esc(who&&who!=='mgr'?accs().find(a=>a.code===who).cccd:$('#u').value)}"></label>`:''}<label>Mật khẩu hiện tại<input id="c1" type="password"></label><label>Mật khẩu mới (từ 8 ký tự, có chữ thường, chữ hoa, số, ký tự đặc biệt)<input id="c2" type="password"></label><label>Nhập lại mật khẩu mới<input id="c3" type="password"></label><div class="row"><button class="g" id="so">Yêu cầu OTP</button></div><p id="om"></p>${type==='psm'?'<p>Mật khẩu mới được lưu vào Tài khoản khu vực, Trưởng Vùng và Amin tổng xem được.</p>':''}<label>Nhập OTP<input id="c4" inputmode="numeric"></label><div class="row"><button id="ok">Hoàn thành</button><button class="g" onclick="close_()">Hủy</button></div>`);
  const check=()=>{target=type==='mgr'?me():accs().find(a=>a.cccd===$('#c0').value.trim());const n=$('#c2').value;
   return !target||target.h!==hash($('#c1').value)?'Tài khoản hoặc mật khẩu hiện tại chưa đúng':!(n.length>=8&&/[a-z]/.test(n)&&/[A-Z]/.test(n)&&/\d/.test(n)&&/[^A-Za-z0-9]/.test(n))?'Mật khẩu mới chưa đủ điều kiện':n!==$('#c3').value?'Hai lần nhập mật khẩu mới không khớp':n===$('#c1').value?'Mật khẩu mới phải khác mật khẩu cũ':''};
  $('#so').onclick=async()=>{await ensureSynced(true);const e=check();if(e)return $('#om').textContent=e;otp={v:String(100000+rnd(900000)),t:Date.now(),n:$('#c2').value,id:target.cccd};$('#om').textContent='Mã OTP của bạn: '+otp.v+' (hiệu lực 2 phút)'};
- $('#ok').onclick=()=>{const e=check();if(e)return $('#om').textContent=e;if(!otp||Date.now()-otp.t>12e4||$('#c4').value.trim()!==otp.v||otp.n!==$('#c2').value||otp.id!==target.cccd)return $('#om').textContent='OTP chưa đúng hoặc đã hết hạn';
-  if(type==='mgr')putMe({...target,h:hash(otp.n)});else{const a=accs(),x=a.find(v=>v.cccd===otp.id);x.h=hash(otp.n);x.pw=otp.n;delete x.tmp;putA(a);log(x.code,'Đổi mật khẩu')}flushSync(false);msg('Đổi mật khẩu thành công')}}
+ $('#ok').onclick=async()=>{const e=check();if(e)return $('#om').textContent=e;if(!otp||Date.now()-otp.t>12e4||$('#c4').value.trim()!==otp.v||otp.n!==$('#c2').value||otp.id!==target.cccd)return $('#om').textContent='OTP chưa đúng hoặc đã hết hạn';
+  if(type==='mgr')putMe({...target,h:hash(otp.n)});else{const a=accs(),x=a.find(v=>v.cccd===otp.id);x.h=hash(otp.n);x.pw=otp.n;delete x.tmp;putA(a);log(x.code,'Đổi mật khẩu')}const ok=await flushSync(false);msg(ok?'Đổi mật khẩu thành công':'Đã đổi mật khẩu (chờ đồng bộ)',ok?'<p>Mật khẩu mới đã được cập nhật cho tất cả thiết bị.</p>':'<p>Mất mạng tạm thời, mật khẩu mới sẽ tự đồng bộ khi có mạng.</p>')}}
 function mgrLogin(r='tv'){role=r;dlg(`<h3>${title()} đăng nhập</h3><label>Tên đăng nhập<input id="mu" autocapitalize="off" spellcheck="false"></label><label>Mật khẩu<input id="mp" type="password"></label><p id="me"></p><div class="row"><button id="go">Đăng nhập</button><button class="g" onclick="close_()">Hủy</button></div>`);
- const go=async()=>{$('#me').textContent='Đang kiểm tra tài khoản...';await ensureSynced(true);if($('#mu').value.trim()!==(r==='adm'?'aminthaisongroup':'thaisongroup')||hash($('#mp').value)!==me().h)return $('#me').textContent='Sai tên đăng nhập hoặc mật khẩu';close_();enter('mgr')};$('#go').onclick=go;$('#mp').onkeydown=e=>{if(e.key==='Enter')go()};$('#mu').focus()}
-async function psmLogin(){const u=$('#u').value.trim(),p=$('#p').value;if(!u||!p)return msg('Thiếu thông tin','<p>Nhập đủ số CCCD và mật khẩu.</p>');await ensureSynced(true);const a=accs().find(x=>x.cccd===u&&x.h===hash(p));if(!a)return msg('Sai CCCD hoặc mật khẩu','<p>Liên hệ Trưởng Vùng nếu cần cấp lại mật khẩu.</p>');$('#p').value='';log(a.code,'Đăng nhập');flushSync(false);enter(a.code)}
+ const go=async()=>{$('#me').textContent='Đang kiểm tra tài khoản...';const ok=await ensureSynced(true);if(!ok&&!st.get(r==='adm'?'ts.adm':'ts.mgr'))return $('#me').textContent='Không kết nối được máy chủ. Vui lòng kiểm tra mạng và thử lại.';if($('#mu').value.trim()!==(r==='adm'?'aminthaisongroup':'thaisongroup')||hash($('#mp').value)!==me().h)return $('#me').textContent='Sai tên đăng nhập hoặc mật khẩu';close_();enter('mgr')};$('#go').onclick=go;$('#mp').onkeydown=e=>{if(e.key==='Enter')go()};$('#mu').focus()}
+async function psmLogin(){const u=$('#u').value.replace(/\s+/g,''),p=$('#p').value;if(!u||!p)return msg('Thiếu thông tin','<p>Nhập đủ số CCCD và mật khẩu.</p>');const ok=await ensureSynced(true);const a=accs().find(x=>x.cccd===u&&x.h===hash(p));if(!a){if(!ok)return msg('Chưa kết nối được máy chủ','<p>Vui lòng kiểm tra kết nối mạng rồi bấm đăng nhập lại.</p>');return msg('Sai CCCD hoặc mật khẩu','<p>Liên hệ Trưởng Vùng nếu cần cấp lại mật khẩu.</p>')}$('#p').value='';log(a.code,'Đăng nhập');await flushSync(false);enter(a.code)}
 $('#p').onkeydown=e=>{if(e.key==='Enter')psmLogin()};
 function enter(w){who=w;$('#home').hidden=true;$('#work').hidden=false;open_(w==='mgr'?'*':w)}
-function logout(){flushSync(true);$('#dd').hidden=true;who=null;cur='';$('#vf').srcdoc='';$('#work').hidden=true;$('#home').hidden=false;$('#pn').innerHTML=''}
+async function logout(){try{$('#vf').contentWindow?.document?.activeElement?.blur()}catch(e){}await new Promise(r=>setTimeout(r,80));await flushSync(false);$('#dd').hidden=true;who=null;cur='';$('#vf').srcdoc='';$('#work').hidden=true;$('#home').hidden=false;$('#pn').innerHTML=''}
 const _rawList=()=>list();function openList(){ensureSynced(true).then(()=>list())}function openUsage(){ensureSynced(true).then(()=>usage())}function bar(){const reg=accs().some(a=>a.code===cur);$('#bar').innerHTML=(who==='mgr'?`<button class="g" data-v="*" onclick="open_('*')">Tổng Thái Sơn Group</button><button class="g ${reg?'on':''}" id="kv" onclick="regions(this)">${reg?'Khu vực: '+cur:'Khu vực'} ▾</button><button class="g" data-v="use" onclick="openUsage()">Theo dõi khu vực sử dụng</button><button class="g" data-v="list" onclick="openList()">Tài khoản khu vực</button><button class="g" data-v="me" onclick="profile()">Thông tin ${title()}</button><button class="g" onclick="pwForm('mgr')">Đổi mật khẩu</button>`:`<button data-v="${who}">Khu vực ${who}</button><button class="g" onclick="pwForm('psm')">Đổi mật khẩu</button><button class="g" onclick="saveNow()">Lưu file</button>`)+'<button class="g" onclick="logout()">Đăng xuất</button>';mark()}
 const mark=()=>document.querySelectorAll('#bar [data-v]').forEach(b=>b.classList.toggle('on',b.dataset.v===cur));
 function show(v){cur=v;$('#pn').hidden=false;$('#vf').hidden=true;bar()}
@@ -283,16 +289,17 @@ window.TSgetBI=async()=>{const ctx=_curBiCtx;if(!ctx)return loadBI();let d=await
 const mkShim=(n,mode)=>'<script>(()=>{let w=parent;while(!w.TSmk)w=w.parent;const real=w.TSmk(\''+n+'\'),m={};const s='+(mode!=='edit')+'?{getItem:k=>m[k]??(k.startsWith(\'sop2027\')?null:real.getItem(k)),setItem:(k,v)=>{if(k.startsWith(\'hcm16.\'))real.setItem(k,v);else m[k]=v},removeItem:k=>delete m[k]}:real;'+(mode==='view'?"m['sop2027_hcm16_v1']=real.getItem('sop2027_hcm16_v1');":'')+'Object.defineProperty(window,\'localStorage\',{configurable:true,value:s})})()<\/script>';
 function open_(v){
  if(who!=='mgr'&&v!==who)return;
- const all=accs(),sel=v==='*'?all:all.filter(a=>a.code===v);
- if(!sel.length)return list();
  cur=v;bar();$('#pn').hidden=true;$('#vf').hidden=false;
  const seq=++_openSeq;
- const mode=v==='*'?'agg':who==='mgr'?'view':'edit',ns=v==='*'?'_agg':v,a=sel[0],shim=mkShim(ns,mode);
- _curBiCtx={v,code:a.code,hasHcm16:sel.some(x=>x.code==='HCM16'),shim};
  const run=async()=>{
   if(!CORE||!INJ)$('#vf').srcdoc='<!doctype html><html lang="vi"><body style="margin:0;height:100vh;display:grid;place-items:center;background:#04301f;color:#f0d69a;font:500 14px system-ui,sans-serif">Đang tải dữ liệu...</body></html>';
-  const [coreTxt,injTxt]=await Promise.all([loadCore(),loadInj(),(who==='mgr'||!st.get('ts.r.'+a.code+'.sop2027_hcm16_v1'))?syncPull(true):ensureSynced()]);
+  const [coreTxt,injTxt]=await Promise.all([loadCore(),loadInj(),syncPull(true)]);
   if(seq!==_openSeq)return;
+  const all=accs(),sel=v==='*'?all:all.filter(a=>a.code===v);
+  if(!sel.length)return list();
+  bar();
+  const mode=v==='*'?'agg':who==='mgr'?'view':'edit',ns=v==='*'?'_agg':v,a=sel[0],shim=mkShim(ns,mode);
+  _curBiCtx={v,code:a.code,hasHcm16:sel.some(x=>x.code==='HCM16'),shim};
   let h=coreTxt;
   if(v==='*')h=h.split('HCM16 INSIGHTS').join('THÁI SƠN INSIGHTS');
   if(v!=='*'&&a.code!=='HCM16')h=h.split('HCM16').join(a.code).split('Phạm Võ Tuấn Duy').join(a.name);
@@ -481,7 +488,7 @@ async function _checkRev(){
   if(typeof j.rev==='number'&&j.rev!==_syncRev){
    const ok=await syncPull(true);
    if(!ok)return;
-   if(who==='mgr'){
+   if(who==='mgr'&&$('#dlg').hidden){
     if(cur==='list')list();
     else if(cur==='use')usage();
     else if(cur&&cur!=='me')open_(cur);

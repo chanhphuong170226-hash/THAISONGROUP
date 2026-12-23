@@ -68,17 +68,20 @@ let writeChain: Promise<void> = Promise.resolve();
 
 function persistStore(): Promise<void> {
   const snapshot = JSON.stringify(store);
-  writeChain = writeChain
+  const task = writeChain
+    .catch(() => {
+      // Allow subsequent writes to proceed after an earlier failure
+    })
     .then(() => {
       fs.mkdirSync(DATA_DIR, { recursive: true });
       const tmpPath = `${STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, snapshot, 'utf8');
       fs.renameSync(tmpPath, STORE_PATH);
-    })
-    .catch((err) => {
-      console.error('[sync] Failed to persist store:', err);
     });
-  return writeChain;
+  writeChain = task.catch((err) => {
+    console.error('[sync] Failed to persist store:', err);
+  });
+  return task;
 }
 
 function appendLogEntries(entries: unknown[]): boolean {
@@ -195,9 +198,19 @@ async function startServer() {
     }
 
     if (changed) {
+      const prevRev = store.rev;
+      const prevUpdatedAt = store.updatedAt;
       store.rev += 1;
       store.updatedAt = Date.now();
-      await persistStore();
+      try {
+        await persistStore();
+      } catch (err) {
+        store.rev = prevRev;
+        store.updatedAt = prevUpdatedAt;
+        console.error('[sync] Disk write failed:', err);
+        res.status(500).json({ ok: false, error: 'Không ghi được dữ liệu trên máy chủ.' });
+        return;
+      }
     }
 
     res.json({
